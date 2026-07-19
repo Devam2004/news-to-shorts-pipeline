@@ -1,0 +1,7 @@
+myenv/
+__pycache__/
+client_secret.json
+token.pickle
+*.mp4
+*.mp3
+raw_clips/
