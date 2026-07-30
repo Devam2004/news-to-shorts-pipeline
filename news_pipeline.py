@@ -20,10 +20,6 @@ from google.api_core.exceptions import ResourceExhausted
 
 from datetime import datetime, timezone
 
-# ---------------------------------------------------------------------
-# Setup
-# ---------------------------------------------------------------------
-
 API_KEY = os.environ.get("GEMINI_API_KEY")
 if not API_KEY:
     raise RuntimeError("GEMINI_API_KEY not found in environment variables.")
@@ -45,15 +41,25 @@ SCORE_THRESHOLD = 0.7
 MAX_STORIES_PER_DAY = 3
 
 MAX_GEMINI_RETRIES = 3
-GEMINI_RETRY_FALLBACK_DELAY = 30  # used if the API doesn't tell us its own suggested delay
+GEMINI_RETRY_FALLBACK_DELAY = 30
 
-
-# ---------------------------------------------------------------------
-# Step 1: Fetch RSS stories
-# ---------------------------------------------------------------------
 
 def fetch_stories(source_name, feed_url, limit=NUM_ENTRIES):
-    parsed = feedparser.parse(feed_url)
+    """
+    Fetches the RSS feed via requests first (which reliably handles
+    SSL/certificates), then hands the already-downloaded content to
+    feedparser just for parsing. feedparser's own built-in fetching
+    uses urllib internally, which can hit SSL verification issues
+    that requests doesn't -- this avoids that entirely.
+    """
+    try:
+        response = requests.get(feed_url, timeout=15)
+        response.raise_for_status()
+    except requests.exceptions.RequestException as e:
+        print(f"[warning] {source_name} feed request failed: {e}")
+        return []
+
+    parsed = feedparser.parse(response.content)
 
     if parsed.bozo:
         print(f"[warning] {source_name} feed had a parsing issue: {parsed.bozo_exception}")
@@ -70,15 +76,9 @@ def fetch_stories(source_name, feed_url, limit=NUM_ENTRIES):
         })
     return stories
 
-
-# ---------------------------------------------------------------------
-# Step 2: Gemini matching + discrepancy detection
-# ---------------------------------------------------------------------
-
 def build_match_prompt(tc_stories, cnet_stories):
     tc_lines = "\n".join(f"{i+1}. {s['title']}" for i, s in enumerate(tc_stories))
     cnet_lines = "\n".join(f"{i+1}. {s['title']}" for i, s in enumerate(cnet_stories))
-
     return f"""You are comparing headlines from two news sources to find
 stories that describe the SAME real-world event or announcement.
 
@@ -119,14 +119,6 @@ If there are no matches, return {{"matches": []}}.
 
 
 def call_gemini_json(prompt):
-    """Shared helper: call Gemini and parse its response as JSON,
-    stripping markdown fences if present.
-
-    Retries with backoff on quota (ResourceExhausted) errors instead
-    of crashing the whole pipeline immediately -- Gemini's error
-    often includes its own suggested retry_delay, which we respect
-    if present, otherwise we fall back to a fixed delay.
-    """
     for attempt in range(1, MAX_GEMINI_RETRIES + 1):
         try:
             response = model.generate_content(prompt)
@@ -136,9 +128,7 @@ def call_gemini_json(prompt):
             for detail in getattr(e, "details", []) or []:
                 if hasattr(detail, "retry_delay"):
                     suggested_delay = detail.retry_delay.seconds
-
             delay = suggested_delay or GEMINI_RETRY_FALLBACK_DELAY
-
             if attempt < MAX_GEMINI_RETRIES:
                 print(f"[warning] Gemini quota hit (attempt {attempt}/{MAX_GEMINI_RETRIES}). "
                       f"Waiting {delay}s before retrying...")
@@ -148,12 +138,10 @@ def call_gemini_json(prompt):
                 return None
 
     raw_text = response.text.strip()
-
     if raw_text.startswith("```"):
         raw_text = raw_text.strip("`")
         if raw_text.startswith("json"):
             raw_text = raw_text[4:].strip()
-
     try:
         return json.loads(raw_text)
     except json.JSONDecodeError:
@@ -170,16 +158,11 @@ def get_matches(tc_stories, cnet_stories):
     return parsed.get("matches", [])
 
 
-# ---------------------------------------------------------------------
-# Step 3: Hacker News corroboration (batched)
-# ---------------------------------------------------------------------
-
 def fetch_hn_top_posts(limit=NUM_HN_STORIES):
     response = requests.get(HN_TOP_STORIES_URL, timeout=10)
     if response.status_code != 200:
         print(f"[error] HN top stories request failed with status {response.status_code}")
         return []
-
     story_ids = response.json()[:limit]
     posts = []
     for story_id in story_ids:
@@ -198,16 +181,11 @@ def fetch_hn_top_posts(limit=NUM_HN_STORIES):
 
 
 def build_batch_hn_prompt(story_titles, hn_posts):
-    """
-    Build one prompt that checks ALL matched stories against the HN
-    list in a single call, instead of one call per story.
-    """
     story_lines = "\n".join(f"{i+1}. {title}" for i, title in enumerate(story_titles))
     hn_lines = "\n".join(
         f"{i+1}. {p['title']} (points: {p['score']}, comments: {p['num_comments']})"
         for i, p in enumerate(hn_posts)
     )
-
     return f"""Here are several news story headlines:
 {story_lines}
 
@@ -235,24 +213,17 @@ Include exactly one result entry per news story, in any order.
 
 
 def get_batch_hn_corroboration(story_titles, hn_posts):
-    """
-    Returns a dict mapping story_index (1-based) -> result dict.
-    Falls back to "not trending" for any story missing from the response.
-    """
     if not hn_posts or not story_titles:
         return {
             i + 1: {"is_trending": False, "matched_post_index": None, "reason": "no HN posts available"}
             for i in range(len(story_titles))
         }
-
     prompt = build_batch_hn_prompt(story_titles, hn_posts)
     parsed = call_gemini_json(prompt)
-
     results_by_index = {}
     if parsed:
         for r in parsed.get("results", []):
             results_by_index[r["story_index"]] = r
-
     for i in range(1, len(story_titles) + 1):
         if i not in results_by_index:
             results_by_index[i] = {
@@ -260,13 +231,8 @@ def get_batch_hn_corroboration(story_titles, hn_posts):
                 "matched_post_index": None,
                 "reason": "not included in Gemini's response",
             }
-
     return results_by_index
 
-
-# ---------------------------------------------------------------------
-# Step 4: Scoring
-# ---------------------------------------------------------------------
 
 def confidence_to_score(confidence):
     return {"high": 1.0, "medium": 0.6, "low": 0.3}.get(confidence, 0.0)
@@ -304,21 +270,35 @@ def calculate_score(match_confidence, is_trending_on_hn, published_struct_time):
     }
 
 
-# ---------------------------------------------------------------------
-# Main pipeline
-# ---------------------------------------------------------------------
-
 def run_pipeline():
     print("=== Step 1: Fetching RSS feeds ===")
     tc_stories = fetch_stories("TechCrunch", FEEDS["TechCrunch"])
     cnet_stories = fetch_stories("CNET", FEEDS["CNET"])
     print(f"Fetched {len(tc_stories)} TechCrunch stories, {len(cnet_stories)} CNET stories.\n")
 
+    if not tc_stories or not cnet_stories:
+        print("[error] One or both feeds returned no stories (likely a fetch failure). Skipping matching.")
+        return [], []
+
     print("=== Step 2: Matching stories via Gemini ===")
     matches = get_matches(tc_stories, cnet_stories)
     print(f"Found {len(matches)} matched pair(s).\n")
 
     if not matches:
+        return [], []
+
+    valid_matches = []
+    for m in matches:
+        tc_idx = m.get("techcrunch_index", 0) - 1
+        cnet_idx = m.get("cnet_index", 0) - 1
+        if 0 <= tc_idx < len(tc_stories) and 0 <= cnet_idx < len(cnet_stories):
+            valid_matches.append(m)
+        else:
+            print(f"[warning] Gemini returned an out-of-range match index, discarding: {m}")
+    matches = valid_matches
+
+    if not matches:
+        print("[error] No valid matches remained after index validation.")
         return [], []
 
     print("=== Step 3: Checking Hacker News corroboration (batched) ===")

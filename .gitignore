@@ -5,3 +5,5 @@ token.pickle
 *.mp4
 *.mp3
 raw_clips/
+trimmed_clips/
+segment_audio/
