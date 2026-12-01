@@ -7,3 +7,5 @@ token.pickle
 raw_clips/
 trimmed_clips/
 segment_audio/
+.env
+final_short_*.mp4

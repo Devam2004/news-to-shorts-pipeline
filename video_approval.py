@@ -27,6 +27,9 @@ if not CHAT_ID:
 
 SEND_VIDEO_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
 
+# curl ships as curl.exe on Windows and as curl on macOS/Linux.
+CURL_BINARY = "curl.exe" if os.name == "nt" else "curl"
+
 MAX_SEND_RETRIES = 3
 RETRY_DELAY_SECONDS = 10
 
@@ -50,12 +53,12 @@ def send_video_for_approval(video_path, story_title, video_id):
         try:
             result = subprocess.run(
                 [
-                    "curl.exe",
+                    CURL_BINARY,
                     "-s",  # silent, don't print progress meter
-                    "-F", f"chat_id={CHAT_ID}",
+                    "--form-string", f"chat_id={CHAT_ID}",
                     "-F", f"video=@{video_path}",
-                    "-F", f"caption={caption}",
-                    "-F", f"reply_markup={json.dumps(keyboard)}",
+                    "--form-string", f"caption={caption}",
+                    "--form-string", f"reply_markup={json.dumps(keyboard)}",
                     SEND_VIDEO_URL,
                 ],
                 capture_output=True,
